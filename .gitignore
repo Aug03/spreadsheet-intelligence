@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Ambientes virtuais
+.venv/
+venv/
+env/
+
+# Segredos e variáveis locais
+.env
+.env.*
+!.env.example
+
+# Arquivos de sistema/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Dados locais e saídas geradas (remova a regra se quiser versionar amostras)
+*.log
+.streamlit/secrets.toml
