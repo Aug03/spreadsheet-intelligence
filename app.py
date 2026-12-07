@@ -8,6 +8,7 @@ from data_processor import (
     diagnose_dataframe,
     list_excel_sheets,
     load_file,
+    prepare_dataframe_for_display,
 )
 
 st.set_page_config(
@@ -77,13 +78,14 @@ if uploaded_file is not None:
     st.subheader("Estrutura das colunas")
     st.dataframe(
         diagnostics.column_details,
-        width="stretch",
+        use_container_width=True,
         hide_index=True,
     )
 
     st.subheader("Pré-visualização dos dados")
-    st.dataframe(dataframe.head(100), width="stretch", hide_index=True)
-    st.caption("Exibindo até os primeiros 100 registros. Os dados completos permanecem carregados.")
+    display_dataframe = prepare_dataframe_for_display(dataframe.head(100))
+    st.dataframe(display_dataframe, use_container_width=True, hide_index=True)
+    st.caption("Exibindo até os primeiros 100 registros. A visualização pode adaptar tipos mistos, mas os dados originais permanecem inalterados.")
 
     st.subheader("Diagnóstico de qualidade")
     if diagnostics.warnings:
@@ -104,7 +106,7 @@ if uploaded_file is not None:
         else:
             st.dataframe(
                 diagnostics.numeric_summary,
-                width="stretch",
+                use_container_width=True,
                 hide_index=True,
             )
 
@@ -114,7 +116,7 @@ if uploaded_file is not None:
         else:
             st.dataframe(
                 diagnostics.categorical_summary,
-                width="stretch",
+                use_container_width=True,
                 hide_index=True,
             )
 else:

@@ -49,8 +49,12 @@ pytest -v
 - Seleção de aba em arquivos Excel com múltiplas abas.
 - Pré-visualização dos primeiros 100 registros.
 - Contagem de linhas, colunas, valores ausentes e duplicatas.
-- Identificação de colunas vazias.
+- Identificação de colunas vazias, inclusive quando contêm apenas espaços.
+- Avisos para nomes de colunas duplicados e colunas com tipos mistos.
+- Identificação heurística de possíveis datas e números brasileiros armazenados como texto.
+- Identificação de células com erros do Excel, como `#REF!` e `#DIV/0!`.
 - Tipos de dados e valores distintos.
 - Estatísticas descritivas numéricas e resumo de categorias.
+- Preparação de uma cópia segura para exibição de colunas com tipos mistos no Streamlit.
 
-Os dados não são corrigidos nem removidos automaticamente nesta etapa.
+Os diagnósticos de datas e números são heurísticos: sinalizam possíveis problemas, mas não convertem valores. Os dados originais não são corrigidos, removidos ou normalizados automaticamente nesta etapa.

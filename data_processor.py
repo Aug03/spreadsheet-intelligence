@@ -5,12 +5,14 @@ mas não corrige, remove ou normaliza registros automaticamente.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
 
 import pandas as pd
+from openpyxl import load_workbook
 
 
 class DataFileError(Exception):
@@ -31,15 +33,34 @@ class DataDiagnostics:
 
 
 SUPPORTED_EXTENSIONS = {".csv", ".xlsx"}
+NUMERIC_SUMMARY_COLUMNS = [
+    "coluna", "count", "mean", "std", "min", "25%", "50%", "75%", "max"
+]
+CATEGORICAL_SUMMARY_COLUMNS = [
+    "coluna", "valores_distintos", "valor_mais_frequente", "frequencia"
+]
+DATE_COLUMN_HINTS = ("data", "date", "dia", "dt_")
+DATE_PATTERN = re.compile(
+    r"^(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$"
+)
+BRAZILIAN_NUMBER_PATTERN = re.compile(
+    r"^(?:R\$\s*)?-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$|^(?:R\$\s*)?-?\d+(?:,\d+)$",
+    re.IGNORECASE,
+)
+FORMULA_ERROR_PATTERN = re.compile(
+    r"^#(?:REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!|SPILL!|CALC!)$",
+    re.IGNORECASE,
+)
 
 
 def _read_bytes(file: bytes | bytearray | BinaryIO) -> bytes:
     if isinstance(file, (bytes, bytearray)):
-        return bytes(file)
-    try:
-        content = file.getvalue()
-    except AttributeError:
-        content = file.read()
+        content = bytes(file)
+    else:
+        try:
+            content = file.getvalue()
+        except AttributeError:
+            content = file.read()
     if not content:
         raise DataFileError("O arquivo está vazio.")
     return content
@@ -84,6 +105,32 @@ def _read_csv(content: bytes) -> pd.DataFrame:
     ) from last_error
 
 
+
+def _read_excel_sheet(content: bytes, sheet_name: str) -> pd.DataFrame:
+    """Lê uma aba preservando cabeçalhos repetidos e células de erro do Excel."""
+    workbook = load_workbook(BytesIO(content), data_only=True, read_only=False)
+    try:
+        worksheet = workbook[sheet_name]
+        rows = list(worksheet.iter_rows())
+        if not rows:
+            return pd.DataFrame()
+
+        header_cells = rows[0]
+        headers = [
+            cell.value if cell.value is not None else f"Unnamed: {position}"
+            for position, cell in enumerate(header_cells)
+        ]
+        records = []
+        for row in rows[1:]:
+            values = [cell.value for cell in row]
+            # O pandas ignora linhas inteiramente vazias durante read_excel.
+            if all(value is None for value in values):
+                continue
+            records.append(values)
+        return pd.DataFrame(records, columns=headers)
+    finally:
+        workbook.close()
+
 def load_file(
     file: bytes | bytearray | BinaryIO,
     filename: str,
@@ -95,9 +142,6 @@ def load_file(
         raise DataFileError("Formato não suportado. Envie um arquivo .csv ou .xlsx.")
 
     content = _read_bytes(file)
-    if not content:
-        raise DataFileError("O arquivo está vazio.")
-
     try:
         if extension == ".csv":
             dataframe = _read_csv(content)
@@ -108,9 +152,7 @@ def load_file(
                 raise DataFileError(
                     f"A aba '{selected_sheet}' não existe neste arquivo."
                 )
-            dataframe = pd.read_excel(
-                BytesIO(content), sheet_name=selected_sheet, engine="openpyxl"
-            )
+            dataframe = _read_excel_sheet(content, selected_sheet)
     except DataFileError:
         raise
     except Exception as exc:
@@ -129,6 +171,61 @@ def load_file(
     return dataframe
 
 
+def _is_empty_series(series: pd.Series) -> bool:
+    """True quando todos os valores são nulos, vazios ou só espaços."""
+    as_text = series.astype("string").str.strip()
+    return bool((series.isna() | as_text.eq("").fillna(False)).all())
+
+
+def _python_type_names(series: pd.Series) -> list[str]:
+    names = {
+        type(value).__name__
+        for value in series.dropna().tolist()
+    }
+    return sorted(names)
+
+
+def _looks_like_text_dates(column_name: str, series: pd.Series) -> bool:
+    """Detecta datas textuais de forma conservadora, sem converter a coluna."""
+    if not any(hint in str(column_name).strip().lower() for hint in DATE_COLUMN_HINTS):
+        return False
+    values = series.dropna()
+    if values.empty:
+        return False
+    text_values = values[values.map(lambda value: isinstance(value, str))].astype(str).str.strip()
+    candidates = text_values[text_values.ne("")]
+    if candidates.empty:
+        return False
+    matches = candidates.map(lambda value: bool(DATE_PATTERN.fullmatch(value)))
+    return bool(matches.mean() >= 0.5)
+
+
+def _looks_like_brazilian_numeric_text(series: pd.Series) -> bool:
+    """Detecta strings com convenção numérica brasileira, sem convertê-las."""
+    values = series.dropna()
+    if values.empty:
+        return False
+    candidates = values[values.map(lambda value: isinstance(value, str))].astype(str).str.strip()
+    if candidates.empty:
+        return False
+    matches = candidates.map(lambda value: bool(BRAZILIAN_NUMBER_PATTERN.fullmatch(value)))
+    return bool(matches.any())
+
+
+def prepare_dataframe_for_display(dataframe: pd.DataFrame) -> pd.DataFrame:
+    """Prepara uma cópia para o Streamlit/Arrow sem alterar o DataFrame original.
+
+    Colunas object com tipos Python diferentes são convertidas para texto apenas
+    na cópia de apresentação. Colunas com nomes duplicados também são suportadas.
+    """
+    display_frame = dataframe.copy(deep=True)
+    for position in range(display_frame.shape[1]):
+        series = display_frame.iloc[:, position]
+        if series.dtype == "object" and len(_python_type_names(series)) > 1:
+            display_frame.isetitem(position, series.astype("string"))
+    return display_frame
+
+
 def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
     """Produz diagnóstico estrutural e estatísticas descritivas básicas."""
     if not isinstance(dataframe, pd.DataFrame):
@@ -136,54 +233,85 @@ def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
     if dataframe.empty and len(dataframe.columns) == 0:
         raise DataFileError("Não há dados para diagnosticar.")
 
-    empty_columns = [
-        str(column)
-        for column in dataframe.columns
-        if dataframe[column].isna().all()
-        or dataframe[column].astype("string").str.strip().eq("").fillna(True).all()
+    column_names = [str(column) for column in dataframe.columns]
+    empty_positions = [
+        position
+        for position in range(dataframe.shape[1])
+        if _is_empty_series(dataframe.iloc[:, position])
     ]
+    empty_columns = [column_names[position] for position in empty_positions]
 
     details = []
-    for column in dataframe.columns:
-        series = dataframe[column]
+    mixed_type_columns: list[str] = []
+    text_date_columns: list[str] = []
+    brazilian_numeric_columns: list[str] = []
+    formula_error_columns: dict[str, int] = {}
+
+    for position, column in enumerate(dataframe.columns):
+        series = dataframe.iloc[:, position]
+        type_names = _python_type_names(series)
+        if len(type_names) > 1:
+            mixed_type_columns.append(str(column))
+        if _looks_like_text_dates(str(column), series):
+            text_date_columns.append(str(column))
+        if _looks_like_brazilian_numeric_text(series):
+            brazilian_numeric_columns.append(str(column))
+
+        non_null_text = series.dropna().astype(str).str.strip()
+        error_count = sum(
+            1 for value in non_null_text if FORMULA_ERROR_PATTERN.fullmatch(value)
+        )
+        if error_count:
+            formula_error_columns[str(column)] = error_count
+
         details.append(
             {
                 "coluna": str(column),
                 "tipo": str(series.dtype),
+                "tipos_encontrados": ", ".join(type_names) if type_names else "—",
                 "valores_preenchidos": int(series.notna().sum()),
                 "valores_ausentes": int(series.isna().sum()),
                 "valores_distintos": int(series.nunique(dropna=True)),
-                "coluna_vazia": str(column) in empty_columns,
+                "coluna_vazia": position in empty_positions,
             }
         )
     column_details = pd.DataFrame(details)
 
-    numeric = dataframe.select_dtypes(include="number")
-    numeric_summary = (
-        numeric.describe().T.reset_index(names="coluna")
-        if not numeric.empty
-        else pd.DataFrame(
-            columns=["coluna", "count", "mean", "std", "min", "25%", "50%", "75%", "max"]
-        )
-    )
+    numeric_positions = [
+        position
+        for position in range(dataframe.shape[1])
+        if pd.api.types.is_numeric_dtype(dataframe.iloc[:, position].dtype)
+    ]
+    numeric = dataframe.iloc[:, numeric_positions]
+    if numeric.shape[1]:
+        # describe() pode aceitar nomes repetidos; renomeamos apenas a cópia.
+        numeric_for_summary = numeric.copy()
+        numeric_for_summary.columns = [column_names[p] for p in numeric_positions]
+        numeric_summary = numeric_for_summary.describe().T.reset_index(names="coluna")
+        numeric_summary = numeric_summary.reindex(columns=NUMERIC_SUMMARY_COLUMNS)
+    else:
+        numeric_summary = pd.DataFrame(columns=NUMERIC_SUMMARY_COLUMNS)
 
-    categorical_columns = dataframe.select_dtypes(
-        include=["object", "category", "string", "bool"]
-    )
     categorical_rows = []
-    for column in categorical_columns.columns:
-        counts = categorical_columns[column].value_counts(dropna=True)
-        categorical_rows.append(
-            {
-                "coluna": str(column),
-                "valores_distintos": int(categorical_columns[column].nunique(dropna=True)),
-                "valor_mais_frequente": str(counts.index[0]) if not counts.empty else None,
-                "frequencia": int(counts.iloc[0]) if not counts.empty else 0,
-            }
-        )
+    for position, column in enumerate(dataframe.columns):
+        series = dataframe.iloc[:, position]
+        if (
+            pd.api.types.is_object_dtype(series.dtype)
+            or isinstance(series.dtype, pd.CategoricalDtype)
+            or pd.api.types.is_string_dtype(series.dtype)
+            or pd.api.types.is_bool_dtype(series.dtype)
+        ):
+            counts = series.value_counts(dropna=True)
+            categorical_rows.append(
+                {
+                    "coluna": str(column),
+                    "valores_distintos": int(series.nunique(dropna=True)),
+                    "valor_mais_frequente": str(counts.index[0]) if not counts.empty else None,
+                    "frequencia": int(counts.iloc[0]) if not counts.empty else 0,
+                }
+            )
     categorical_summary = pd.DataFrame(
-        categorical_rows,
-        columns=["coluna", "valores_distintos", "valor_mais_frequente", "frequencia"],
+        categorical_rows, columns=CATEGORICAL_SUMMARY_COLUMNS
     )
 
     missing_cells = int(dataframe.isna().sum().sum())
@@ -198,11 +326,35 @@ def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
             "Colunas completamente vazias ou contendo apenas texto em branco: "
             + ", ".join(empty_columns)
         )
-    if dataframe.columns.duplicated().any():
-        duplicated_names = dataframe.columns[dataframe.columns.duplicated()].tolist()
+
+    duplicated_names = dataframe.columns[dataframe.columns.duplicated()].tolist()
+    if len(duplicated_names):
         warnings.append(
             "Existem nomes de colunas duplicados: "
-            + ", ".join(map(str, duplicated_names))
+            + ", ".join(map(str, dict.fromkeys(duplicated_names)))
+        )
+    if mixed_type_columns:
+        warnings.append(
+            "Possíveis inconsistências de tipos (mais de um tipo de valor na coluna): "
+            + ", ".join(dict.fromkeys(mixed_type_columns))
+        )
+    if text_date_columns:
+        warnings.append(
+            "Possíveis datas armazenadas como texto: "
+            + ", ".join(dict.fromkeys(text_date_columns))
+        )
+    if brazilian_numeric_columns:
+        warnings.append(
+            "Possíveis números armazenados como texto no formato brasileiro: "
+            + ", ".join(dict.fromkeys(brazilian_numeric_columns))
+        )
+    if formula_error_columns:
+        descriptions = [
+            f"{column} ({count})" for column, count in formula_error_columns.items()
+        ]
+        warnings.append(
+            "Foram encontrados possíveis erros de fórmula/célula: "
+            + ", ".join(descriptions)
         )
 
     return DataDiagnostics(
