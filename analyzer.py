@@ -1,28 +1,17 @@
-"""Motor analítico (Etapa 2).
-
-Recebe o DataFrame lido por ``data_processor.load_file`` e produz um
-``AnalysisReport``: tipos e papéis das colunas, conversões aplicadas,
-indicadores de negócio e anomalias.
+"""Motor analítico determinístico guiado por esquema semântico.
 
 Princípios:
+- Zero heurísticas de palavras-chave ou adivinhação de IDs sequenciais.
+- Toda classificação de tipo, papel e localidade (BR vs. US, DMY vs. MDY) vem
+  explicitamente do ``SheetSchema`` validado pelo usuário.
 - O DataFrame original nunca é alterado. A análise roda numa cópia limpa,
-  exposta em ``report.dataframe`` (útil para o dashboard da Etapa 4).
-- Toda conversão feita na cópia é registrada em ``report.conversoes``.
-- ``report.to_dict()`` / ``report.to_json()`` geram um resumo compacto e
-  serializável, que é a entrada prevista para a IA na Etapa 3 (a IA nunca
-  precisa receber a planilha crua).
-
-Convenções assumidas (contexto brasileiro):
-- Texto numérico: ``1.250,50`` e ``R$ 2.300,00`` usam ponto de milhar e vírgula
-  decimal; ``12.5`` é lido como decimal com ponto; ``1,250`` é lido como 1,25.
-- Datas em texto: ``15/03/2026`` é dia/mês/ano; ``2026-03-15`` é ISO.
+  exposta em ``report.dataframe``.
 """
 from __future__ import annotations
 
 import json
 import math
 import re
-import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Any
@@ -31,13 +20,10 @@ import numpy as np
 import pandas as pd
 
 from data_processor import FORMULA_ERROR_PATTERN, DataFileError, diagnose_dataframe
+from schema_inference import ColumnSchema, DateFormat, NumberFormat, SheetSchema
 
 __all__ = ["AnalysisReport", "ColumnProfile", "analyze_dataframe", "parse_number"]
 
-# ---------------------------------------------------------------------------
-# Parâmetros
-# ---------------------------------------------------------------------------
-CONVERSION_THRESHOLD = 0.8      # fração mínima de valores que precisam converter
 MIN_ROWS_FOR_OUTLIERS = 8
 IQR_FACTOR = 1.5
 EXTREME_IQR_FACTOR = 3.0
@@ -45,51 +31,22 @@ TOP_N = 5
 MAX_CATEGORY_COLUMNS = 5
 MAX_PERIODS = 36
 MISSING_RATIO_ALERT = 0.2
-MIN_ROWS_FOR_ID_BY_UNIQUENESS = 20
-MAX_CATEGORY_TEXT_LENGTH = 60
 MIN_VALID_YEAR, MAX_VALID_YEAR = 1900, 2100
 
-ID_TOKENS = {
-    "id", "codigo", "cod", "cpf", "cnpj", "sku", "ean", "nf", "nfe",
-    "matricula", "protocolo",
-}
-ID_NUMBER_TOKENS = {"numero", "num", "nr"}
-ID_DOCUMENT_TOKENS = {"pedido", "nota", "fatura", "contrato", "documento"}
-
-PERIOD_TOKENS = {"ano", "mes", "trimestre", "semestre", "semana", "year", "month"}
-PERCENT_TOKENS = {"percentual", "pct", "taxa", "margem", "percent", "porcentagem", "rate"}
-PRICE_TOKENS = {"preco", "unitario", "unitaria", "unit", "ticket", "price", "tarifa"}
-QUANTITY_TOKENS = {
-    "quantidade", "qtd", "qtde", "qtda", "unidades", "itens", "volume",
-    "estoque", "pedidos", "quantity", "qty",
-}
-# A ordem define a prioridade na escolha da métrica principal.
-VALUE_TOKENS = (
-    "faturamento", "receita", "revenue", "valor", "total", "amount", "lucro",
-    "profit", "custo", "cost", "despesa", "saldo", "montante", "salario",
-    "desconto", "imposto", "comissao",
-)
-
-DATE_REGEX = re.compile(
-    r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?$"
-)
-YEAR_FIRST_REGEX = re.compile(r"^\d{4}[-/.]")
-LEADING_ZERO_REGEX = re.compile(r"^0\d+$")
 _BR_THOUSANDS = re.compile(r"^\d{1,3}(?:\.\d{3})+(?:,\d+)?$")
+_US_THOUSANDS = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
 _COMMA_DECIMAL = re.compile(r"^\d+,\d+$")
 _PLAIN_NUMBER = re.compile(r"^\d+(?:\.\d+)?$")
+_ISO_DATE_RE = re.compile(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
 
 SEVERITY_ORDER = {"alta": 0, "media": 1, "baixa": 2}
 
 
-# ---------------------------------------------------------------------------
-# Estruturas de resultado
-# ---------------------------------------------------------------------------
 @dataclass
 class ColumnProfile:
     coluna: str
-    tipo: str            # numerico, data, categorico, identificador, texto, booleano, vazio
-    papel: str | None    # valor, preco, quantidade, percentual, metrica, periodo
+    tipo: str
+    papel: str | None
     preenchidos: int
     ausentes: int
     distintos: int
@@ -105,9 +62,26 @@ class AnalysisReport:
     anomalias: list[dict[str, Any]]
     avisos_qualidade: list[str]
     dataframe: pd.DataFrame = field(repr=False, compare=False)
+    original: pd.DataFrame = field(repr=False, compare=False)
+
+    def registros_afetados(self, anomalia: dict[str, Any]) -> pd.DataFrame | None:
+        """Linhas da planilha original afetadas por uma anomalia."""
+        positions = anomalia.get("_registros")
+        if not positions:
+            return None
+        frame = self.original.reset_index(drop=True).iloc[positions].copy()
+        frame.columns = self.dataframe.columns
+        column = anomalia.get("coluna")
+        if column in frame.columns:
+            frame = frame[[column] + [c for c in frame.columns if c != column]]
+        label = "registro"
+        while label in frame.columns:
+            label = "_" + label
+        frame.insert(0, label, [position + 1 for position in positions])
+        return frame.reset_index(drop=True)
 
     def to_dict(self) -> dict[str, Any]:
-        """Resumo serializável em JSON (sem o DataFrame)."""
+        """Resumo serializável em JSON (sem o DataFrame bruto)."""
         return _clean(
             {
                 "resumo": self.resumo,
@@ -123,13 +97,13 @@ class AnalysisReport:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent, allow_nan=False)
 
 
-# ---------------------------------------------------------------------------
-# Utilidades
-# ---------------------------------------------------------------------------
 def _clean(obj: Any) -> Any:
-    """Converte tipos numpy/pandas em tipos JSON puros (NaN vira None)."""
     if isinstance(obj, dict):
-        return {str(key): _clean(value) for key, value in obj.items()}
+        return {
+            str(key): _clean(value)
+            for key, value in obj.items()
+            if not str(key).startswith("_")
+        }
     if isinstance(obj, (list, tuple)):
         return [_clean(value) for value in obj]
     if isinstance(obj, (bool, np.bool_)):
@@ -152,13 +126,6 @@ def _clean(obj: Any) -> Any:
     return obj
 
 
-def _tokens(name: Any) -> list[str]:
-    """Quebra um nome de coluna em palavras minúsculas e sem acento."""
-    text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode()
-    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)  # ValorTotal -> Valor Total
-    return [token for token in re.split(r"[^a-zA-Z0-9]+", text.lower()) if token]
-
-
 def _object_series(values: list[Any], index: pd.Index) -> pd.Series:
     return pd.Series(values, index=index, dtype=object)
 
@@ -176,7 +143,7 @@ def _normalize_cell(value: Any) -> Any:
     return np.nan if _is_missing(value) else value
 
 
-def _format_category(value: Any) -> Any:
+def _format_text_or_id(value: Any) -> Any:
     if _is_missing(value):
         return np.nan
     if isinstance(value, (float, np.floating)) and float(value).is_integer():
@@ -206,10 +173,10 @@ def _note(column: str, kind: str, **extra: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Conversões
+# Parsing objetivo guiado pelo esquema
 # ---------------------------------------------------------------------------
-def parse_number(value: Any) -> float | None:
-    """Converte número (ou texto numérico brasileiro) em float; None se inválido."""
+def parse_number(value: Any, locale: NumberFormat = "BR") -> float | None:
+    """Converte número conforme a localidade definida no esquema ('BR', 'US' ou 'neutro')."""
     if isinstance(value, (bool, np.bool_)) or _is_missing(value):
         return None
     if isinstance(value, (int, float, np.integer, np.floating)):
@@ -221,7 +188,7 @@ def parse_number(value: Any) -> float | None:
     sign = 1.0
     if text.startswith("(") and text.endswith(")"):
         sign, text = -1.0, text[1:-1]
-    text = re.sub(r"R\$|\s", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"R\$|\$|\s", "", text, flags=re.IGNORECASE)
     if text.endswith("%"):
         text = text[:-1]
     if text.startswith("-"):
@@ -229,195 +196,182 @@ def parse_number(value: Any) -> float | None:
     elif text.startswith("+"):
         text = text[1:]
 
-    if _BR_THOUSANDS.fullmatch(text):
-        text = text.replace(".", "").replace(",", ".")
-    elif _COMMA_DECIMAL.fullmatch(text):
-        text = text.replace(",", ".")
-    elif not _PLAIN_NUMBER.fullmatch(text):
-        return None
+    if locale == "US":
+        if _US_THOUSANDS.fullmatch(text):
+            text = text.replace(",", "")
+        elif not _PLAIN_NUMBER.fullmatch(text):
+            return None
+    else:
+        if _BR_THOUSANDS.fullmatch(text):
+            text = text.replace(".", "").replace(",", ".")
+        elif _COMMA_DECIMAL.fullmatch(text):
+            text = text.replace(",", ".")
+        elif not _PLAIN_NUMBER.fullmatch(text):
+            return None
+
     return sign * float(text)
 
 
-def _try_numeric(series: pd.Series) -> tuple[pd.Series, dict[str, Any]] | None:
+def _convert_numeric_series(
+    series: pd.Series, locale: NumberFormat
+) -> tuple[pd.Series, dict[str, Any]]:
     values = series.dropna()
     if values.empty:
-        return None
-    if any(isinstance(v, str) and LEADING_ZERO_REGEX.fullmatch(v) for v in values):
-        return None  # códigos como "00123" não são quantidades
+        return pd.Series(np.nan, index=series.index, dtype="float64"), {
+            "convertidos": 0,
+            "nao_convertidos": 0,
+            "exemplos_nao_convertidos": [],
+            "_registros": [],
+        }
 
-    parsed = pd.to_numeric(values.map(parse_number), errors="coerce")
+    parsed = pd.to_numeric(
+        values.map(lambda v: parse_number(v, locale=locale)), errors="coerce"
+    )
     ok = parsed.notna()
-    if ok.mean() < CONVERSION_THRESHOLD:
-        return None
-
     converted = pd.Series(np.nan, index=series.index, dtype="float64")
     converted.loc[parsed.index] = parsed.astype("float64")
+
     from_text = int(values[ok].map(lambda v: isinstance(v, str)).sum())
     info = {
         "convertidos": from_text,
         "nao_convertidos": int((~ok).sum()),
         "exemplos_nao_convertidos": [str(v) for v in values[~ok].head(3)],
+        "_registros": values[~ok].index.tolist(),
     }
     return converted, info
 
 
-def _try_date(series: pd.Series) -> tuple[pd.Series, dict[str, Any]] | None:
+def _convert_date_series(
+    series: pd.Series, date_format: DateFormat
+) -> tuple[pd.Series, dict[str, Any]]:
     values = series.dropna()
     if values.empty:
-        return None
+        return pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]"), {
+            "convertidos": 0,
+            "nao_convertidos": 0,
+            "exemplos_nao_convertidos": [],
+            "_registros": [],
+        }
 
     is_date_obj = values.map(lambda v: isinstance(v, (datetime, date, pd.Timestamp)))
     is_text = values.map(lambda v: isinstance(v, str))
-    text = values[is_text].map(str.strip)
-    text = text[text.map(lambda v: bool(DATE_REGEX.fullmatch(v)))]
-    if (len(text) + int(is_date_obj.sum())) / len(values) < CONVERSION_THRESHOLD:
-        return None
 
     parts: list[pd.Series] = []
     if is_date_obj.any():
         parts.append(pd.to_datetime(values[is_date_obj], errors="coerce"))
-    iso = text[text.map(lambda v: bool(YEAR_FIRST_REGEX.match(v)))]
-    if not iso.empty:
-        normalized = iso.str.replace(r"[/.]", "-", regex=True)
-        parts.append(pd.to_datetime(normalized, format="mixed", errors="coerce"))
-    day_first = text.drop(iso.index)
-    if not day_first.empty:
-        normalized = day_first.str.replace(r"[-.]", "/", regex=True)
-        parts.append(pd.to_datetime(normalized, format="mixed", dayfirst=True, errors="coerce"))
 
-    parsed = pd.concat(parts).reindex(series.index)
+    text = values[is_text].map(str.strip)
+    if not text.empty:
+        iso = text[text.map(lambda v: bool(_ISO_DATE_RE.match(v)))]
+        if not iso.empty:
+            normalized_iso = iso.str.replace(r"[/.]", "-", regex=True)
+            parts.append(pd.to_datetime(normalized_iso, format="mixed", errors="coerce"))
+
+        non_iso = text.drop(iso.index)
+        if not non_iso.empty:
+            normalized = non_iso.str.replace(r"[-.]", "/", regex=True)
+            dayfirst = date_format != "MDY"
+            parts.append(
+                pd.to_datetime(normalized, format="mixed", dayfirst=dayfirst, errors="coerce")
+            )
+
+    if parts:
+        parsed = pd.concat(parts).reindex(series.index)
+    else:
+        parsed = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+
     parsed = parsed.where(parsed.dt.year.between(MIN_VALID_YEAR, MAX_VALID_YEAR))
     ok = parsed.loc[values.index].notna()
-    if ok.mean() < CONVERSION_THRESHOLD:
-        return None
-
     from_text = int(is_text[ok].sum())
     info = {
         "convertidos": from_text,
         "nao_convertidos": int((~ok).sum()),
         "exemplos_nao_convertidos": [str(v) for v in values[~ok].head(3)],
+        "_registros": values[~ok].index.tolist(),
     }
     return parsed, info
 
 
-# ---------------------------------------------------------------------------
-# Classificação de colunas
-# ---------------------------------------------------------------------------
-def _is_id_name(tokens: list[str]) -> bool:
-    token_set = set(tokens)
-    if token_set & ID_TOKENS:
-        return True
-    return bool(token_set & ID_NUMBER_TOKENS and token_set & ID_DOCUMENT_TOKENS)
-
-
-def _numeric_role(tokens: list[str]) -> str:
-    token_set = set(tokens)
-    if token_set & PERCENT_TOKENS:
-        return "percentual"
-    if token_set & PRICE_TOKENS and "total" not in token_set:
-        return "preco"
-    if token_set & set(VALUE_TOKENS):
-        return "valor"
-    if token_set & QUANTITY_TOKENS:
-        return "quantidade"
-    return "metrica"
-
-
-def _value_priority(column: str) -> int:
-    token_set = set(_tokens(column))
-    positions = [i for i, token in enumerate(VALUE_TOKENS) if token in token_set]
-    return min(positions) if positions else len(VALUE_TOKENS)
-
-
-def _is_index_like(series: pd.Series) -> bool:
-    values = series.dropna()
-    if len(values) < 5 or len(values) != len(series):
-        return False
-    if not (values % 1 == 0).all() or values.iloc[0] not in (0, 1):
-        return False
-    return bool((values.diff().dropna() == 1).all())  # 1, 2, 3... ou 0, 1, 2...
-
-
-def _classify_text(series: pd.Series) -> str:
-    values = series.dropna()
-    count, distinct = len(values), values.nunique()
-    average_length = values.map(len).mean()
-    if count >= MIN_ROWS_FOR_ID_BY_UNIQUENESS and distinct / count >= 0.9:
-        return "texto" if average_length > MAX_CATEGORY_TEXT_LENGTH else "identificador"
-    if average_length > MAX_CATEGORY_TEXT_LENGTH:
-        return "texto"
-    return "categorico"
-
-
-def _infer_column(
-    name: str, raw: pd.Series
+def _apply_column_schema(
+    name: str,
+    raw: pd.Series,
+    col_schema: ColumnSchema,
 ) -> tuple[pd.Series, str, str | None, list[dict[str, Any]]]:
-    """Limpa e classifica uma coluna. Retorna (série limpa, tipo, papel, notas)."""
-    tokens = _tokens(name)
+    """Aplica estritamente o esquema validado a uma coluna."""
     notes: list[dict[str, Any]] = []
-    dtype = raw.dtype
-
-    if pd.api.types.is_bool_dtype(dtype):
-        return raw, "booleano", None, notes
-    if pd.api.types.is_datetime64_any_dtype(dtype):
-        return raw, ("data" if raw.notna().any() else "vazio"), None, notes
-    if pd.api.types.is_numeric_dtype(dtype):
-        if not raw.notna().any():
-            return raw, "vazio", None, notes
-        if _is_id_name(tokens) or _is_index_like(raw):
-            return raw, "identificador", None, notes
-        if set(tokens) & PERIOD_TOKENS and (raw.dropna() % 1 == 0).all():
-            return raw.map(_format_category).astype(object), "categorico", "periodo", notes
-        return raw, "numerico", _numeric_role(tokens), notes
-
-    # Colunas de texto/objeto: normaliza células, remove erros de fórmula.
     cells = _object_series([_normalize_cell(v) for v in raw.tolist()], raw.index)
+
     is_error = cells.map(
         lambda v: isinstance(v, str) and bool(FORMULA_ERROR_PATTERN.fullmatch(v))
     )
     if is_error.any():
         notes.append(
-            _note(name, "erros_formula_removidos", convertidos=int(is_error.sum()),
-                  detalhe="células com #REF!, #DIV/0! etc. tratadas como ausentes na análise")
+            _note(
+                name,
+                "erros_formula_removidos",
+                convertidos=int(is_error.sum()),
+                detalhe="células com #REF!, #DIV/0! etc. tratadas como ausentes na análise",
+                _registros=is_error[is_error].index.tolist(),
+            )
         )
         cells = cells.mask(is_error, np.nan)
 
-    if cells.dropna().empty:
+    if col_schema.tipo == "vazio" or cells.dropna().empty:
         return cells, "vazio", None, notes
 
-    if _is_id_name(tokens):
-        return cells.map(_format_category).astype(object), "identificador", None, notes
+    if col_schema.tipo == "identificador":
+        return cells.map(_format_text_or_id).astype(object), "identificador", None, notes
 
-    date_result = _try_date(cells)
-    if date_result is not None:
-        parsed, info = date_result
+    if col_schema.tipo == "booleano":
+        return cells, "booleano", None, notes
+
+    if col_schema.tipo == "data":
+        parsed, info = _convert_date_series(cells, col_schema.formato_data)
         if info["convertidos"] or info["nao_convertidos"]:
             notes.append(_note(name, "texto_para_data", **info))
         return parsed, "data", None, notes
 
-    numeric_result = _try_numeric(cells)
-    if numeric_result is not None:
-        converted, info = numeric_result
+    if col_schema.tipo == "numerico":
+        converted, info = _convert_numeric_series(cells, col_schema.formato_numero)
         if info["convertidos"] or info["nao_convertidos"]:
             notes.append(_note(name, "texto_para_numero", **info))
-        role = _numeric_role(tokens)
+        role = col_schema.papel or "metrica"
         return converted, "numerico", role, notes
 
-    text_cells = cells.map(_format_category).astype(object)
-    return text_cells, _classify_text(text_cells), None, notes
+    if col_schema.tipo == "categorico":
+        role = "periodo" if col_schema.papel == "periodo" else None
+        return cells.map(_format_text_or_id).astype(object), "categorico", role, notes
+
+    # tipo == "texto"
+    return cells.map(_format_text_or_id).astype(object), "texto", None, notes
 
 
 def prepare_analysis_frame(
     dataframe: pd.DataFrame,
+    schema: SheetSchema,
 ) -> tuple[pd.DataFrame, list[ColumnProfile], list[dict[str, Any]]]:
     """Gera a cópia limpa, os perfis de coluna e o registro de conversões."""
     source = dataframe.reset_index(drop=True)
     names, conversions = _unique_names(source.columns)
+    schema_by_col = {c.coluna: c for c in schema.colunas}
 
     cleaned: dict[str, pd.Series] = {}
     profiles: list[ColumnProfile] = []
+
     for position, name in enumerate(names):
-        series, kind, role, notes = _infer_column(name, source.iloc[:, position])
+        base_name = str(source.columns[position])
+        col_schema = schema_by_col.get(base_name) or schema_by_col.get(name)
+        if col_schema is None:
+            col_schema = ColumnSchema(
+                coluna=name,
+                tipo="texto",
+                confianca="incerta",
+                justificativa="Coluna ausente no esquema.",
+            )
+
+        series, kind, role, notes = _apply_column_schema(
+            name, source.iloc[:, position], col_schema
+        )
         conversions.extend(notes)
         cleaned[name] = series
         filled = int(series.notna().sum())
@@ -438,13 +392,19 @@ def prepare_analysis_frame(
 # ---------------------------------------------------------------------------
 # Indicadores
 # ---------------------------------------------------------------------------
-def _pick_primary_metric(profiles: list[ColumnProfile]) -> str | None:
+def _pick_primary_metric(profiles: list[ColumnProfile], schema: SheetSchema) -> str | None:
     numeric = [p for p in profiles if p.tipo == "numerico" and p.preenchidos > 0]
-    values = [p for p in numeric if p.papel == "valor"]
-    if values:
-        return min(values, key=lambda p: _value_priority(p.coluna)).coluna
-    quantities = [p for p in numeric if p.papel == "quantidade"]
-    return quantities[0].coluna if quantities else None
+    if not numeric:
+        return None
+    if schema.metrica_principal:
+        for p in numeric:
+            if p.coluna == schema.metrica_principal:
+                return p.coluna
+    for preferred_role in ("valor", "quantidade", "metrica"):
+        candidates = [p for p in numeric if p.papel == preferred_role]
+        if candidates:
+            return candidates[0].coluna
+    return None
 
 
 def _metric_indicators(df: pd.DataFrame, profiles: list[ColumnProfile]) -> list[dict[str, Any]]:
@@ -458,10 +418,12 @@ def _metric_indicators(df: pd.DataFrame, profiles: list[ColumnProfile]) -> list[
             item["total"] = values.sum()
         item.update(
             media=values.mean(),
-            mediana=values.median(),
-            minimo=values.min(),
-            maximo=values.max(),
             desvio_padrao=values.std() if len(values) > 1 else None,
+            minimo=values.min(),
+            quartil_1=values.quantile(0.25),
+            mediana=values.median(),
+            quartil_3=values.quantile(0.75),
+            maximo=values.max(),
             preenchidos=len(values),
         )
         indicators.append(item)
@@ -519,12 +481,23 @@ def _category_rankings(
 
 
 def _time_series(
-    df: pd.DataFrame, profiles: list[ColumnProfile], primary: str | None
+    df: pd.DataFrame,
+    profiles: list[ColumnProfile],
+    primary: str | None,
+    schema: SheetSchema,
 ) -> dict[str, Any] | None:
     date_profiles = [p for p in profiles if p.tipo == "data" and p.preenchidos > 0]
     if not date_profiles:
         return None
-    date_column = max(date_profiles, key=lambda p: p.preenchidos).coluna
+
+    date_column = None
+    if schema.coluna_data_principal:
+        for p in date_profiles:
+            if p.coluna == schema.coluna_data_principal:
+                date_column = p.coluna
+                break
+    if date_column is None:
+        date_column = max(date_profiles, key=lambda p: p.preenchidos).coluna
 
     dates = df[date_column]
     valid = dates.notna()
@@ -583,7 +556,7 @@ def _outlier_anomalies(df: pd.DataFrame, profiles: list[ColumnProfile]) -> list[
             continue
         distance = np.maximum(low - outliers, outliers - high)
         extreme = int((distance > (EXTREME_IQR_FACTOR - IQR_FACTOR) * iqr).sum())
-        worst = distance.sort_values(ascending=False).head(TOP_N).index
+        worst_first = distance.sort_values(ascending=False).index
         found.append(
             {
                 "tipo": "outlier_iqr",
@@ -598,8 +571,10 @@ def _outlier_anomalies(df: pd.DataFrame, profiles: list[ColumnProfile]) -> list[
                     f"(método IQR) em '{profile.coluna}'."
                 ),
                 "exemplos": [
-                    {"registro": int(i) + 1, "valor": float(outliers[i])} for i in worst
+                    {"registro": int(i) + 1, "valor": float(outliers[i])}
+                    for i in worst_first[:TOP_N]
                 ],
+                "_registros": worst_first.tolist(),
             }
         )
     return found
@@ -621,6 +596,7 @@ def _quality_anomalies(
                     "gravidade": "alta",
                     "quantidade": item["convertidos"],
                     "descricao": f"{item['convertidos']} célula(s) com erro de fórmula em '{item['coluna']}'.",
+                    "_registros": item["_registros"],
                 }
             )
         elif item["conversao"] in ("texto_para_numero", "texto_para_data") and item["nao_convertidos"]:
@@ -635,6 +611,7 @@ def _quality_anomalies(
                         "ser interpretados e foram ignorados nos cálculos."
                     ),
                     "exemplos": item["exemplos_nao_convertidos"],
+                    "_registros": item["_registros"],
                 }
             )
 
@@ -662,10 +639,12 @@ def _quality_anomalies(
                         f"{profile.percentual_ausente:.1f}% dos registros de "
                         f"'{profile.coluna}' estão ausentes."
                     ),
+                    "_registros": df.index[df[profile.coluna].isna()].tolist(),
                 }
             )
         if profile.tipo == "numerico" and profile.papel in ("quantidade", "preco"):
-            negatives = int((df[profile.coluna] < 0).sum())
+            negative_rows = df.index[df[profile.coluna] < 0].tolist()
+            negatives = len(negative_rows)
             if negatives:
                 found.append(
                     {
@@ -673,13 +652,19 @@ def _quality_anomalies(
                         "coluna": profile.coluna,
                         "gravidade": "media",
                         "quantidade": negatives,
-                        "descricao": f"{negatives} valor(es) negativo(s) em '{profile.coluna}', "
-                                     "coluna em que negativos normalmente não são esperados.",
+                        "descricao": (
+                            f"{negatives} valor(es) negativo(s) em '{profile.coluna}', "
+                            "coluna em que negativos normalmente não são esperados."
+                        ),
+                        "_registros": negative_rows,
                     }
                 )
 
     duplicates = int(df.duplicated().sum())
     if duplicates:
+        members = df[df.duplicated(keep=False)]
+        group = members.groupby(list(members.columns), sort=False, dropna=False).ngroup()
+        duplicate_rows = group.sort_values(kind="stable").index.tolist()
         found.append(
             {
                 "tipo": "linhas_duplicadas",
@@ -688,6 +673,7 @@ def _quality_anomalies(
                 "quantidade": duplicates,
                 "percentual_registros": duplicates / len(df) * 100,
                 "descricao": f"{duplicates} registro(s) completamente duplicado(s).",
+                "_registros": duplicate_rows,
             }
         )
     return found
@@ -696,18 +682,26 @@ def _quality_anomalies(
 # ---------------------------------------------------------------------------
 # API pública
 # ---------------------------------------------------------------------------
-def analyze_dataframe(dataframe: pd.DataFrame) -> AnalysisReport:
-    """Executa o motor analítico completo sobre um DataFrame carregado."""
+def analyze_dataframe(
+    dataframe: pd.DataFrame,
+    schema: SheetSchema,
+    extra_warnings: list[str] | None = None,
+) -> AnalysisReport:
+    """Executa o motor analítico completo guiado pelo esquema semântico validado."""
     if not isinstance(dataframe, pd.DataFrame):
         raise TypeError("analyze_dataframe espera um pandas.DataFrame.")
+    if not isinstance(schema, SheetSchema):
+        raise TypeError("analyze_dataframe requer um SheetSchema validado.")
     if dataframe.empty:
         raise DataFileError("Não há dados para analisar.")
 
-    clean, profiles, conversions = prepare_analysis_frame(dataframe)
-    primary = _pick_primary_metric(profiles)
-    series = _time_series(clean, profiles, primary)
+    clean, profiles, conversions = prepare_analysis_frame(dataframe, schema)
+    primary = _pick_primary_metric(profiles, schema)
+    series = _time_series(clean, profiles, primary, schema)
 
-    anomalies = _outlier_anomalies(clean, profiles) + _quality_anomalies(clean, profiles, conversions)
+    anomalies = _outlier_anomalies(clean, profiles) + _quality_anomalies(
+        clean, profiles, conversions
+    )
     anomalies.sort(key=lambda a: SEVERITY_ORDER[a["gravidade"]])
 
     type_counts: dict[str, int] = {}
@@ -728,12 +722,15 @@ def analyze_dataframe(dataframe: pd.DataFrame) -> AnalysisReport:
         "por_categoria": _category_rankings(clean, profiles, primary),
         "serie_temporal": series,
     }
+    warnings = diagnose_dataframe(dataframe).warnings + list(extra_warnings or [])
+
     return AnalysisReport(
         resumo=summary,
         colunas=profiles,
         conversoes=conversions,
         indicadores=indicators,
         anomalias=anomalies,
-        avisos_qualidade=diagnose_dataframe(dataframe).warnings,
+        avisos_qualidade=warnings,
         dataframe=clean,
+        original=dataframe,
     )

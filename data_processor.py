@@ -1,7 +1,10 @@
-"""Leitura e diagnóstico inicial de planilhas empresariais.
+"""Leitura e diagnóstico estrutural inicial de planilhas empresariais.
 
-O módulo preserva os dados originais: nesta etapa ele diagnostica problemas,
-mas não corrige, remove ou normaliza registros automaticamente.
+Princípios:
+- Preserva os dados originais sem alterar valores.
+- Permite ler a grade bruta (para detectar cabeçalhos deslocados e rodapés de total)
+  e extrair a tabela a partir da linha de cabeçalho confirmada.
+- Zero listas de palavras-chave para inferir tipos ou papéis de colunas.
 """
 from __future__ import annotations
 
@@ -39,14 +42,6 @@ NUMERIC_SUMMARY_COLUMNS = [
 CATEGORICAL_SUMMARY_COLUMNS = [
     "coluna", "valores_distintos", "valor_mais_frequente", "frequencia"
 ]
-DATE_COLUMN_HINTS = ("data", "date", "dia", "dt_")
-DATE_PATTERN = re.compile(
-    r"^(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$"
-)
-BRAZILIAN_NUMBER_PATTERN = re.compile(
-    r"^(?:R\$\s*)?-?\d{1,3}(?:\.\d{3})+(?:,\d+)?$|^(?:R\$\s*)?-?\d+(?:,\d+)$",
-    re.IGNORECASE,
-)
 FORMULA_ERROR_PATTERN = re.compile(
     r"^#(?:REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!|SPILL!|CALC!)$",
     re.IGNORECASE,
@@ -82,18 +77,20 @@ def list_excel_sheets(file: bytes | bytearray | BinaryIO) -> list[str]:
         ) from exc
 
 
-def _read_csv(content: bytes) -> pd.DataFrame:
-    # UTF-8 é tentado primeiro; cp1252 cobre muitos CSVs exportados no Windows.
+def _read_csv_raw(content: bytes) -> pd.DataFrame:
+    """Lê o CSV como grade bruta (header=None) preservando todas as linhas."""
     last_error: Exception | None = None
     for encoding in ("utf-8-sig", "cp1252", "latin-1"):
         try:
-            return pd.read_csv(
+            raw = pd.read_csv(
                 BytesIO(content),
                 sep=None,
+                header=None,
                 engine="python",
                 encoding=encoding,
                 on_bad_lines="error",
             )
+            return raw.dropna(how="all").reset_index(drop=True)
         except pd.errors.EmptyDataError as exc:
             raise DataFileError("O CSV não contém dados.") from exc
         except (UnicodeDecodeError, pd.errors.ParserError, ValueError) as exc:
@@ -105,38 +102,30 @@ def _read_csv(content: bytes) -> pd.DataFrame:
     ) from last_error
 
 
-
-def _read_excel_sheet(content: bytes, sheet_name: str) -> pd.DataFrame:
-    """Lê uma aba preservando cabeçalhos repetidos e células de erro do Excel."""
+def _read_excel_raw(content: bytes, sheet_name: str) -> pd.DataFrame:
+    """Lê uma aba do Excel como grade bruta preservando erros de fórmula e linhas de título."""
     workbook = load_workbook(BytesIO(content), data_only=True, read_only=False)
     try:
         worksheet = workbook[sheet_name]
-        rows = list(worksheet.iter_rows())
-        if not rows:
-            return pd.DataFrame()
-
-        header_cells = rows[0]
-        headers = [
-            cell.value if cell.value is not None else f"Unnamed: {position}"
-            for position, cell in enumerate(header_cells)
-        ]
         records = []
-        for row in rows[1:]:
+        for row in worksheet.iter_rows():
             values = [cell.value for cell in row]
-            # O pandas ignora linhas inteiramente vazias durante read_excel.
             if all(value is None for value in values):
                 continue
             records.append(values)
-        return pd.DataFrame(records, columns=headers)
+        if not records:
+            return pd.DataFrame()
+        return pd.DataFrame(records).reset_index(drop=True)
     finally:
         workbook.close()
 
-def load_file(
+
+def load_raw_grid(
     file: bytes | bytearray | BinaryIO,
     filename: str,
     sheet_name: str | None = None,
 ) -> pd.DataFrame:
-    """Lê CSV ou XLSX e retorna um DataFrame sem alterar os valores."""
+    """Lê CSV ou XLSX como grade bruta (colunas 0..N-1), sem promover cabeçalho."""
     extension = Path(filename).suffix.lower()
     if extension not in SUPPORTED_EXTENSIONS:
         raise DataFileError("Formato não suportado. Envie um arquivo .csv ou .xlsx.")
@@ -144,7 +133,7 @@ def load_file(
     content = _read_bytes(file)
     try:
         if extension == ".csv":
-            dataframe = _read_csv(content)
+            grid = _read_csv_raw(content)
         else:
             available_sheets = list_excel_sheets(content)
             selected_sheet = sheet_name or available_sheets[0]
@@ -152,7 +141,7 @@ def load_file(
                 raise DataFileError(
                     f"A aba '{selected_sheet}' não existe neste arquivo."
                 )
-            dataframe = _read_excel_sheet(content, selected_sheet)
+            grid = _read_excel_raw(content, selected_sheet)
     except DataFileError:
         raise
     except Exception as exc:
@@ -161,63 +150,69 @@ def load_file(
             "e se sua extensão corresponde ao conteúdo."
         ) from exc
 
-    if dataframe.empty and len(dataframe.columns) == 0:
-        raise DataFileError("A planilha está vazia ou não possui cabeçalhos.")
-    if dataframe.empty:
-        raise DataFileError("A planilha possui cabeçalhos, mas não contém registros.")
-    if len(dataframe.columns) == 0:
-        raise DataFileError("A planilha não possui colunas.")
+    if grid.empty or grid.shape[1] == 0:
+        raise DataFileError("A planilha está vazia ou não possui dados.")
+    return grid
 
-    return dataframe
+
+def extract_table_with_header(
+    raw_grid: pd.DataFrame,
+    header_row: int = 0,
+    ignore_rows: list[int] | None = None,
+) -> pd.DataFrame:
+    """Extrai um DataFrame tabular a partir de uma grade bruta, aplicando cabeçalho e exclusões."""
+    if raw_grid.empty:
+        raise DataFileError("A planilha está vazia.")
+    if header_row < 0 or header_row >= len(raw_grid):
+        raise DataFileError(
+            f"Linha de cabeçalho inválida ({header_row}). A planilha possui {len(raw_grid)} linhas."
+        )
+
+    header_values = raw_grid.iloc[header_row].tolist()
+    headers = [
+        str(val).strip() if (val is not None and not (isinstance(val, float) and pd.isna(val)) and str(val).strip())
+        else f"Unnamed: {idx}"
+        for idx, val in enumerate(header_values)
+    ]
+
+    ignored = set(ignore_rows or [])
+    keep_indices = [
+        idx for idx in range(header_row + 1, len(raw_grid)) if idx not in ignored
+    ]
+    if not keep_indices:
+        raise DataFileError("A planilha possui cabeçalhos, mas não contém registros utilizáveis.")
+
+    table = raw_grid.iloc[keep_indices].copy().reset_index(drop=True)
+    table.columns = headers
+    return table
+
+
+def load_file(
+    file: bytes | bytearray | BinaryIO,
+    filename: str,
+    sheet_name: str | None = None,
+    header_row: int = 0,
+    ignore_rows: list[int] | None = None,
+) -> pd.DataFrame:
+    """Lê CSV ou XLSX e retorna um DataFrame tabular sem alterar os valores."""
+    raw_grid = load_raw_grid(file, filename=filename, sheet_name=sheet_name)
+    return extract_table_with_header(
+        raw_grid, header_row=header_row, ignore_rows=ignore_rows
+    )
 
 
 def _is_empty_series(series: pd.Series) -> bool:
-    """True quando todos os valores são nulos, vazios ou só espaços."""
     as_text = series.astype("string").str.strip()
     return bool((series.isna() | as_text.eq("").fillna(False)).all())
 
 
 def _python_type_names(series: pd.Series) -> list[str]:
-    names = {
-        type(value).__name__
-        for value in series.dropna().tolist()
-    }
+    names = {type(value).__name__ for value in series.dropna().tolist()}
     return sorted(names)
 
 
-def _looks_like_text_dates(column_name: str, series: pd.Series) -> bool:
-    """Detecta datas textuais de forma conservadora, sem converter a coluna."""
-    if not any(hint in str(column_name).strip().lower() for hint in DATE_COLUMN_HINTS):
-        return False
-    values = series.dropna()
-    if values.empty:
-        return False
-    text_values = values[values.map(lambda value: isinstance(value, str))].astype(str).str.strip()
-    candidates = text_values[text_values.ne("")]
-    if candidates.empty:
-        return False
-    matches = candidates.map(lambda value: bool(DATE_PATTERN.fullmatch(value)))
-    return bool(matches.mean() >= 0.5)
-
-
-def _looks_like_brazilian_numeric_text(series: pd.Series) -> bool:
-    """Detecta strings com convenção numérica brasileira, sem convertê-las."""
-    values = series.dropna()
-    if values.empty:
-        return False
-    candidates = values[values.map(lambda value: isinstance(value, str))].astype(str).str.strip()
-    if candidates.empty:
-        return False
-    matches = candidates.map(lambda value: bool(BRAZILIAN_NUMBER_PATTERN.fullmatch(value)))
-    return bool(matches.any())
-
-
 def prepare_dataframe_for_display(dataframe: pd.DataFrame) -> pd.DataFrame:
-    """Prepara uma cópia para o Streamlit/Arrow sem alterar o DataFrame original.
-
-    Colunas object com tipos Python diferentes são convertidas para texto apenas
-    na cópia de apresentação. Colunas com nomes duplicados também são suportadas.
-    """
+    """Prepara uma cópia segura para exibição no Streamlit/Arrow sem alterar o original."""
     display_frame = dataframe.copy(deep=True)
     for position in range(display_frame.shape[1]):
         series = display_frame.iloc[:, position]
@@ -227,7 +222,7 @@ def prepare_dataframe_for_display(dataframe: pd.DataFrame) -> pd.DataFrame:
 
 
 def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
-    """Produz diagnóstico estrutural e estatísticas descritivas básicas."""
+    """Produz diagnóstico estrutural objetivo (nulos, duplicatas, tipos Python e erros de fórmula)."""
     if not isinstance(dataframe, pd.DataFrame):
         raise TypeError("diagnose_dataframe espera um pandas.DataFrame.")
     if dataframe.empty and len(dataframe.columns) == 0:
@@ -243,8 +238,6 @@ def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
 
     details = []
     mixed_type_columns: list[str] = []
-    text_date_columns: list[str] = []
-    brazilian_numeric_columns: list[str] = []
     formula_error_columns: dict[str, int] = {}
 
     for position, column in enumerate(dataframe.columns):
@@ -252,10 +245,6 @@ def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
         type_names = _python_type_names(series)
         if len(type_names) > 1:
             mixed_type_columns.append(str(column))
-        if _looks_like_text_dates(str(column), series):
-            text_date_columns.append(str(column))
-        if _looks_like_brazilian_numeric_text(series):
-            brazilian_numeric_columns.append(str(column))
 
         non_null_text = series.dropna().astype(str).str.strip()
         error_count = sum(
@@ -284,7 +273,6 @@ def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
     ]
     numeric = dataframe.iloc[:, numeric_positions]
     if numeric.shape[1]:
-        # describe() pode aceitar nomes repetidos; renomeamos apenas a cópia.
         numeric_for_summary = numeric.copy()
         numeric_for_summary.columns = [column_names[p] for p in numeric_positions]
         numeric_summary = numeric_for_summary.describe().T.reset_index(names="coluna")
@@ -337,16 +325,6 @@ def diagnose_dataframe(dataframe: pd.DataFrame) -> DataDiagnostics:
         warnings.append(
             "Possíveis inconsistências de tipos (mais de um tipo de valor na coluna): "
             + ", ".join(dict.fromkeys(mixed_type_columns))
-        )
-    if text_date_columns:
-        warnings.append(
-            "Possíveis datas armazenadas como texto: "
-            + ", ".join(dict.fromkeys(text_date_columns))
-        )
-    if brazilian_numeric_columns:
-        warnings.append(
-            "Possíveis números armazenados como texto no formato brasileiro: "
-            + ", ".join(dict.fromkeys(brazilian_numeric_columns))
         )
     if formula_error_columns:
         descriptions = [

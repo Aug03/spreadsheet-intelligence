@@ -22,6 +22,6 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Dados locais e saídas geradas (remova a regra se quiser versionar amostras)
+# Dados locais e saídas geradas
 *.log
 .streamlit/secrets.toml

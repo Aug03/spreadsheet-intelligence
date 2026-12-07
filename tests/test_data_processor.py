@@ -6,8 +6,10 @@ import pytest
 from data_processor import (
     DataFileError,
     diagnose_dataframe,
+    extract_table_with_header,
     list_excel_sheets,
     load_file,
+    load_raw_grid,
     prepare_dataframe_for_display,
 )
 
@@ -49,6 +51,21 @@ def test_list_excel_sheets_and_select_sheet():
     assert list_excel_sheets(content) == ["Vendas", "Despesas"]
     result = load_file(content, "empresa.xlsx", sheet_name="Despesas")
     assert result["valor"].tolist() == [5]
+
+
+def test_extract_table_with_shifted_header_and_ignored_footer():
+    raw = pd.DataFrame(
+        [
+            ["Relatório Mensal", None],
+            ["Produto", "Valor"],
+            ["Notebook", 3000],
+            ["TOTAL", 3000],
+        ]
+    )
+    table = extract_table_with_header(raw, header_row=1, ignore_rows=[3])
+    assert table.columns.tolist() == ["Produto", "Valor"]
+    assert len(table) == 1
+    assert table.loc[0, "Produto"] == "Notebook"
 
 
 def test_missing_duplicates_and_empty_columns():
@@ -123,21 +140,11 @@ def test_mixed_python_types_are_reported():
     assert "str" in details["tipos_encontrados"]
 
 
-def test_text_dates_brazilian_numeric_strings_and_formula_errors_are_reported():
-    frame = pd.DataFrame(
-        {
-            "data_venda": ["15/03/2026", "2026-03-16", "17/03/2026"],
-            "faturamento": ["1.250,50", "R$ 2.300,00", "500,00"],
-            "resultado": ["OK", "#REF!", "#DIV/0!"],
-        }
-    )
+def test_formula_errors_are_reported_without_keyword_heuristics():
+    frame = pd.DataFrame({"resultado": ["OK", "#REF!", "#DIV/0!"]})
     result = diagnose_dataframe(frame)
     warnings = " ".join(result.warnings)
-    assert "datas armazenadas como texto" in warnings
-    assert "números armazenados como texto" in warnings
     assert "erros de fórmula/célula" in warnings
-    assert "data_venda" in warnings
-    assert "faturamento" in warnings
     assert "resultado" in warnings
 
 
@@ -155,21 +162,6 @@ def test_prepare_dataframe_for_display_handles_duplicate_column_names():
     display_frame = prepare_dataframe_for_display(frame)
     assert display_frame.shape == (2, 2)
     assert frame.iloc[0, 0] == 1
-
-
-def test_mixed_dataframe_can_be_serialized_to_arrow():
-    pa = pytest.importorskip("pyarrow")
-    frame = pd.DataFrame(
-        {
-            "id": [1, 2, 3],
-            "valor": pd.Series([10, "não informado", 30], dtype=object),
-        }
-    )
-    display_frame = prepare_dataframe_for_display(frame)
-    table = pa.Table.from_pandas(display_frame, preserve_index=False)
-    assert table.num_rows == 3
-    assert table.column("valor").to_pylist() == ["10", "não informado", "30"]
-    assert isinstance(frame.iloc[0, 1], int)
 
 
 def test_empty_file_raises():
