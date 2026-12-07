@@ -1,8 +1,10 @@
-"""Interface inicial do Spreadsheet Intelligence."""
+"""Interface do Spreadsheet Intelligence (Etapas 1 e 2)."""
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
+from analyzer import analyze_dataframe
 from data_processor import (
     DataFileError,
     diagnose_dataframe,
@@ -59,6 +61,7 @@ if uploaded_file is not None:
             sheet_name=selected_sheet,
         )
         diagnostics = diagnose_dataframe(dataframe)
+        report = analyze_dataframe(dataframe)
     except DataFileError as error:
         st.error(str(error))
         st.stop()
@@ -119,6 +122,91 @@ if uploaded_file is not None:
                 use_container_width=True,
                 hide_index=True,
             )
+    st.divider()
+    st.header("Análise automática")
+    st.caption(
+        "Os cálculos usam uma cópia limpa da planilha (textos numéricos e datas "
+        "convertidos). Os dados originais permanecem inalterados."
+    )
+
+    summary = report.resumo
+    top_columns = st.columns(3)
+    top_columns[0].metric("Métrica principal", summary["metrica_principal"] or "—")
+    top_columns[1].metric("Coluna de data", summary["coluna_data_principal"] or "—")
+    if summary["periodo_inicio"] is not None:
+        period = f"{summary['periodo_inicio']:%d/%m/%Y} a {summary['periodo_fim']:%d/%m/%Y}"
+    else:
+        period = "—"
+    top_columns[2].metric("Período dos dados", period)
+
+    st.subheader("Tipos e papéis das colunas")
+    st.dataframe(
+        pd.DataFrame([vars(column) for column in report.colunas]),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    if report.conversoes:
+        with st.expander(f"Conversões aplicadas na análise ({len(report.conversoes)})"):
+            st.dataframe(
+                pd.DataFrame(report.conversoes).astype(str),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    st.subheader("Indicadores")
+    if report.indicadores["metricas"]:
+        st.dataframe(
+            pd.DataFrame(report.indicadores["metricas"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("Não foram identificadas colunas numéricas para calcular indicadores.")
+
+    for ranking in report.indicadores["por_categoria"]:
+        with st.expander(
+            f"Principais categorias — {ranking['coluna']} ({ranking['operacao']} de {ranking['metrica']})"
+        ):
+            st.dataframe(
+                pd.DataFrame(ranking["principais"]),
+                use_container_width=True,
+                hide_index=True,
+            )
+            if ranking["demais"]["categorias"]:
+                st.caption(
+                    f"Outras {ranking['demais']['categorias']} categorias não exibidas."
+                )
+
+    time_series = report.indicadores["serie_temporal"]
+    if time_series:
+        st.subheader(f"Evolução mensal — {time_series['operacao']} de {time_series['metrica']}")
+        st.dataframe(
+            pd.DataFrame(time_series["periodos"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+        change = time_series["variacao_ultimo_periodo_percentual"]
+        if change is not None:
+            st.caption(f"Variação do último mês frente ao anterior: {change:+.1f}%.")
+        if time_series["ultimo_periodo_pode_estar_incompleto"]:
+            st.caption("O último mês pode estar incompleto; a variação deve ser lida com cautela.")
+
+    st.subheader("Anomalias e pontos de atenção")
+    if report.anomalias:
+        for anomaly in report.anomalias:
+            message = f"**{anomaly['tipo']}** — {anomaly['descricao']}"
+            if anomaly["gravidade"] == "alta":
+                st.error(message)
+            elif anomaly["gravidade"] == "media":
+                st.warning(message)
+            else:
+                st.info(message)
+    else:
+        st.success("Nenhuma anomalia relevante foi detectada pelas regras atuais.")
+
+    with st.expander("Resumo estruturado (base para a IA na Etapa 3)"):
+        st.json(report.to_dict(), expanded=False)
 else:
     st.info("Envie uma planilha para começar.")
     st.markdown(
@@ -128,5 +216,6 @@ else:
         - Permite selecionar abas de arquivos Excel.
         - Identifica tipos de colunas, valores ausentes e duplicatas.
         - Apresenta estatísticas descritivas básicas.
+        - Classifica colunas, calcula indicadores e detecta anomalias.
         """
     )
