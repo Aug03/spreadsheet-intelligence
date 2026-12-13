@@ -33,7 +33,7 @@ OPENAI_MODEL=gpt-5.4-mini
 
 ```powershell
 # Testes offline (sem gastar créditos da API)
-pytest -v
+python -m pytest -v
 
 # Testar conexão e custo da chave OpenAI
 python check_api.py
