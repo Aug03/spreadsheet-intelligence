@@ -1,4 +1,4 @@
-# Spreadsheet Intelligence — Arquitetura Híbrida
+# Spreadsheet Intelligence - Arquitetura Híbrida
 
 Aplicação local em Streamlit para análise de planilhas empresariais (CSV/XLSX) combinando **inferência semântica via OpenAI (`gpt-5.4-mini` + Pydantic)**, **validação matemática/humana**, **cálculo determinístico em Python/Pandas** e **relatório executivo auditado**.
 
